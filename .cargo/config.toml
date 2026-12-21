@@ -1,0 +1,22 @@
+[build]
+# sccache is not installed on this machine. Install it and uncomment:
+# rustc-wrapper = "sccache"
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = [
+    "-C",
+    "link-arg=-fuse-ld=lld",
+    # reqwest's HTTP/3 support is gated behind this cfg.
+    "--cfg",
+    "reqwest_unstable",
+]
+
+[target.'cfg(target_os = "macos")']
+rustflags = [
+    "-C",
+    "link-arg=-Wl,-dead_strip",
+    # reqwest's HTTP/3 support is gated behind this cfg.
+    "--cfg",
+    "reqwest_unstable",
+]

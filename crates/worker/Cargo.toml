@@ -1,0 +1,13 @@
+[package]
+name = "worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+h3-canary = ["dep:reqwest"]
+
+[dependencies]
+reqwest = { workspace = true, optional = true }

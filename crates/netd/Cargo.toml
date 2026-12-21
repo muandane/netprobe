@@ -1,0 +1,17 @@
+[package]
+name = "netd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+h3-canary = ["dep:worker", "worker/h3-canary"]
+
+[dependencies]
+net-core.workspace = true
+worker = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
