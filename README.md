@@ -1,10 +1,12 @@
 # netprobe
 
-A local network diagnostics tool with a daemon, CLI, and terminal dashboard. It samples latency to the gateway, DNS resolvers, Cloudflare, and correlated application endpoints, keeps rolling windows, classifies likely causes, and publishes snapshots over local IPC. It sends no traffic through a proxy and captures no packets. No server or account is needed.
+A local network diagnostics tool for the terminal. A daemon probes latency to your gateway, DNS resolvers, Cloudflare, and the apps using your network. It keeps rolling statistics, ranks the paths, classifies likely causes, and serves snapshots over local IPC. A CLI and a `ratatui` dashboard read those snapshots.
+
+netprobe does not proxy traffic, intercept TLS, capture packets, or load a kernel driver. It needs no server or account.
 
 ## Install
 
-Requires Rust 1.85 or newer.
+netprobe requires Rust 1.85 or newer. Run these from the repository root:
 
 ```sh
 cargo install --path crates/netd --locked
@@ -20,23 +22,19 @@ cargo install --git https://github.com/muandane/netprobe netd-cli --locked
 cargo install --git https://github.com/muandane/netprobe netd-tui --locked
 ```
 
-For the HTTP/3 canary build of the daemon:
+Add `--features h3-canary` to the `netd` install to enable the HTTP/3 canary. Without it, the canary has no data and `colo` stays `?`.
 
-```sh
-cargo install --path crates/netd --features h3-canary --locked
-```
-
-The installed commands are `netd`, `netd-cli`, and `netd-tui`. There are no prebuilt artifacts or CI workflows yet, so cargo builds from source.
+The commands are `netd`, `netd-cli`, and `netd-tui`. There are no prebuilt artifacts or CI workflows yet, so cargo builds from source.
 
 ## Run
 
-Start the daemon first.
+Start the daemon first:
 
 ```sh
 netd
 ```
 
-Then use a client from another terminal.
+Then use a client in another terminal:
 
 ```sh
 netd-cli status
@@ -46,7 +44,7 @@ netd-tui
 
 Inside the workspace, use `cargo run -p netd`, `cargo run -p netd-cli`, and `cargo run -p netd-tui`.
 
-The clients read from a running daemon and do not probe on their own. The daemon runs in the foreground and logs only errors. Press Ctrl-C or send SIGTERM to stop it. It removes its socket on the way out.
+The clients read from a running daemon. They do not probe on their own. The daemon runs in the foreground and logs only errors. Press Ctrl-C or send SIGTERM. The daemon removes its socket when it exits.
 
 To leave the daemon running in the background:
 
@@ -54,9 +52,9 @@ To leave the daemon running in the background:
 netd --daemon
 ```
 
-That re-executes `netd` with the same endpoint, redirects its stderr to `<socket>.log` unless `--log-file` is set, prints the PID and paths, and exits. Stop it with `netd --stop` on the same endpoint, or with `kill -TERM <pid>`. `--stop` asks the daemon to shut down over IPC and waits up to 2 seconds. It prints a note and exits 0 when nothing is listening.
+The command starts a background copy of `netd` and redirects its stderr to `<socket>.log` unless `--log-file` is set. It prints the PID and paths, then exits. Stop it with `netd --stop` or `kill -TERM <pid>`. `--stop` sends a shutdown command over IPC and waits up to 2 seconds. It exits 0 with a note when nothing is listening.
 
-To use another endpoint, pass `--socket` to `netd`, `netd-cli`, or `netd-tui`, or set `NETD_SOCKET` in every process.
+All three programs accept `--socket PATH`. You can also set `NETD_SOCKET` once for every process.
 
 ```sh
 netd --socket /tmp/netprobe.sock
@@ -74,13 +72,19 @@ netd-cli export [--out FILE] [--dns-profile]
 netd-cli tui
 ```
 
-`status` prints the current snapshot. `diag` forces a probe and prints targets, resolvers, MTU, interface posture, drift, and findings. `--strict` exits non-zero when a critical finding exists. `test` starts an A/B window and prints the delta against the 5-minute baseline when it finishes. `export` writes the advisory JSON report, redacted unless `--include-sensitive` is passed. `--dns-profile` adds the best resolver as an advisory profile. `tui` opens the dashboard.
+| Command | Effect |
+| --- | --- |
+| `status` | Print the current snapshot. `--watch` keeps printing updates. |
+| `diag` | Force a probe, then print targets, resolvers, MTU, interface posture, drift, and findings. `--strict` exits non-zero on a critical finding. |
+| `test` | Run a labeled A/B window and print the delta against the 5-minute baseline when it finishes. |
+| `export` | Write the advisory JSON report. `--dns-profile` adds the best resolver as a profile. |
+| `tui` | Open the dashboard. |
 
-Output that contains addresses is redacted by default. IPv4 keeps its first two octets, IPv6 keeps its first two hextets, and MACs keep the vendor prefix. Pass `--include-sensitive` to see the raw values.
+Output that contains addresses is redacted by default. IPv4 keeps its first two octets, IPv6 keeps its first two hextets, and MACs keep the vendor prefix. Pass `--include-sensitive` to print the raw values.
 
-## TUI keys
+## TUI
 
-The dashboard opens on the Graph tab. Tabs are `1` Overview, `2` Activity, `3` Graph, and `4` Health.
+`netd-tui` opens on the Graph tab. The tabs are `1` Overview, `2` Activity, `3` Graph, and `4` Health.
 
 | Key | Action |
 | --- | --- |
@@ -93,69 +97,76 @@ The dashboard opens on the Graph tab. Tabs are `1` Overview, `2` Activity, `3` G
 | `h` | Toggle help |
 | `q` | Quit |
 
-The Graph tab mirrors the RTT series above a zero baseline and the selected lower series below it. The lower series is the QUIC canary delta when it has data, otherwise loss, otherwise jitter. Each panel has a flat title rule, the chart has time and RTT axes, and the stats line pins now, 2-second average, and peak. The middle strip shows observed health, the QUIC canary, and the Cloudflare edge. The bottom split shows path RTT ratio bars, the best resolver, and per-target rows with deltas against the 5-minute baseline. A one-line alert strip shows a running A/B test or the current findings.
+The Graph tab has a flat, borderless layout. The main panel mirrors RTT above a zero baseline and the selected lower series below it. The lower series is canary delta when available, then loss, then jitter. It shows the current value, a 2-second average, and the peak.
 
-The IPC reader runs on its own task and the UI polls it every 200 ms, so rendering never waits on network I/O.
+A second panel tracks probe lifecycle and timeout rate. The middle strip covers observed health, the QUIC canary, and the Cloudflare edge. The bottom split holds path RTT bars, the best resolver, and one row per target with a 5-minute delta. A one-line strip shows a running A/B test or the current findings.
+
+The IPC reader runs on its own task. The UI polls it every 200 ms, so drawing never waits on the network.
 
 ## Configuration
 
 | Variable | Purpose |
 | --- | --- |
 | `NETD_SOCKET` | IPC endpoint shared by all three programs |
-| `NETPROBE_RESOLVERS` | Comma-separated extra DNS servers, `ip` or `ip:port` |
-| `NETPROBE_TARGETS` | Comma-separated extra probes, `label=host:port` or `host:port` |
-| `NETPROBE_ALLOW` | Only correlate processes whose name contains one of these |
+| `NETPROBE_RESOLVERS` | Extra DNS servers, comma-separated as `ip` or `ip:port` |
+| `NETPROBE_TARGETS` | Extra probes, comma-separated as `label=host:port` or `host:port` |
+| `NETPROBE_ALLOW` | Only correlate processes whose name contains one of these values |
 | `NETPROBE_BLOCK` | Extra process names to exclude from correlation |
 | `NETPROBE_SOCKET_LIMIT` | Maximum correlated probe targets, default 8 |
 
-## What it measures
+## Measurements
 
-Each tick probes the gateway, `1.1.1.1:443`, `1.0.0.1:443`, up to four DNS resolvers, the HTTP/3 canary when enabled, up to three socket-correlated application endpoints, and any configured targets. Probes run concurrently with bounded timeouts.
+| Area | What netprobe records |
+| --- | --- |
+| Probes | Gateway, `1.1.1.1:443`, `1.0.0.1:443`, up to four DNS resolvers, the HTTP/3 canary, up to three correlated app endpoints, and configured targets. They run concurrently with bounded timeouts. |
+| Per-target stats | 64-sample windows with p50, p95, p99, RFC 3550 jitter, median absolute deviation of consecutive deltas, loss, sample count, and last RTT. |
+| Baselines | 300 points, about 5 minutes, with p50, p95, jitter, and loss deltas plus improvement and regression flags. |
+| Ranking | Loss first, then jitter, then p95. The result is advisory. |
+| Resolver racing | UDP answer time and answer consistency against the first reference answer. Resolvers rank by consistency, then speed. |
+| Interface posture | Wi-Fi or Ethernet, RSSI and channel where exposed, ECN, and qdisc. MTU has its own row. |
+| MTU canary | A bounded DF-bit ping search, refreshed every 5 minutes when plain ICMP works. |
+| Drift | Changes in egress IP, ASN, or Cloudflare colo during a session. |
+| Socket correlation | Remote endpoint to process mapping for extra probe targets, read from the OS socket table. |
+| Bufferbloat | Interface byte deltas compared with RTT change while the link is busy. |
+| A/B tests | Labeled windows compared against the baseline captured at start, with results appended to the rollup. |
+| Classifier | `gateway_spike`, `wifi_contention`, `dns_slow_or_unstable`, `mtu_blackhole`, `isp_peering_degradation`, `route_or_nat_drift`, and `bufferbloat_suspect`. Each finding has severity, confidence, evidence, and remediation. |
 
-Every target keeps a 64-sample window with p50, p95, p99, RFC 3550 jitter, median absolute deviation of consecutive deltas, loss, sample count, and last seen RTT. A 300-point window supplies the 5-minute baseline and delta flags. Targets are ranked by the advisory score, which compares loss first, then jitter, then p95.
+## Safety model
 
-Resolver racing measures UDP answer time and answer consistency against the first reference answer. It ranks resolvers by consistency, then speed, and publishes a recommendation only. It never edits system DNS settings.
+netprobe never steers or proxies traffic. There is no TUN or TAP device, no SOCKS or HTTP proxy, no WireGuard relay, no TLS interception, no kernel driver, and no process memory or DLL injection. Socket tables are read-only. DNS and routing recommendations are advisory; netprobe does not change system settings.
 
-Interface posture reports Wi-Fi or Ethernet, MTU, link speed, RSSI and channel when the OS exposes them, ECN, and the qdisc. The MTU canary runs a bounded binary search with DF-bit pings. Egress IP, ASN, and colo changes are recorded as drift events.
+## Platform limits
 
-Read-only socket correlation maps remote endpoints to process names for extra probe targets. It uses `lsof` on macOS, `/proc/net` on Linux, and `netstat` plus `tasklist` on Windows. It never captures packets or reads payloads.
+| Area | Limit |
+| --- | --- |
+| ICMP | Goes through the system `ping` command. netprobe opens no raw sockets. If `ping` is missing or blocked, ICMP probes and MTU discovery are unavailable while TCP and DNS still work. |
+| DNS transports | Racing uses plain UDP to port 53. DoH and DoT are not implemented, so a resolver must answer UDP to be ranked. |
+| Wi-Fi telemetry | macOS needs `airport` or a privileged `wdutil` for RSSI and channel, so those fields are often missing. Linux reads `/proc/net/wireless` and `iw`. Windows reads `netsh wlan`. |
+| Queue posture | Qdisc and CAKE detection is Linux-only through `tc`. ECN detection is best effort everywhere. |
+| Socket correlation | Degrades to a status message when the OS command is missing or restricted. Correlated app probes use TCP reachability RTT, not the app's own protocol RTT. |
+| History | A/B results go to a bounded NDJSON rollup next to the socket. SQLite is not used. |
+| Windows | The workspace type-checks for `x86_64-pc-windows-gnu` but has not been run on Windows in this repository. |
 
-The classifier emits these findings from pure rules: `gateway_spike`, `wifi_contention`, `dns_slow_or_unstable`, `mtu_blackhole`, `isp_peering_degradation`, `route_or_nat_drift`, and `bufferbloat_suspect`. Each carries a severity, confidence, evidence, and remediation.
-
-## Zero-trust guarantees
-
-There is no TUN or TAP device, no SOCKS or HTTP proxy, no WireGuard relay, no TLS interception, no kernel driver, and no process memory or DLL injection. Socket tables are read-only. DNS and routing changes are advisory only. The daemon never steers or proxies traffic.
-
-## Privilege and platform limits
-
-ICMP goes through the system `ping` command. Raw sockets are never opened. If `ping` is missing or blocked, ICMP probes and MTU discovery stay unavailable, and TCP and DNS still work.
-
-DNS racing uses plain UDP to port 53. DoH and DoT transports are not implemented. A resolver can only be ranked if it answers UDP.
-
-Wi-Fi RSSI and channel need `airport` or a privileged `wdutil` on macOS, and are often unavailable. Linux reads `/proc/net/wireless` and `iw`. Windows reads `netsh wlan`. Qdisc and CAKE posture are Linux-only through `tc`. ECN detection is best effort on every platform.
-
-Socket correlation degrades to a status message when the OS command is missing or restricted. Correlated application probes use TCP reachability RTT to the remote endpoint, not the application's own protocol RTT.
-
-Historical A/B results are appended to a bounded NDJSON rollup next to the socket. SQLite is not used.
-
-The Windows path type-checks with
+The Windows check is:
 
 ```sh
 rustup target add x86_64-pc-windows-gnu
 cargo check --workspace --target x86_64-pc-windows-gnu
 ```
 
-but it has not been run on Windows in this repository.
-
 ## IPC protocol
 
-The daemon writes a 4-byte big-endian length, then a JSON object. The current snapshot has these top-level fields:
+The daemon writes a 4-byte big-endian length, then a JSON snapshot. A minimal snapshot is:
 
 ```json
-{"schema_version":2,"p50_us":12000,"p95_us":48000,"jitter_us":3500,"loss_pct":0.5,"colo":"SJC","asn":"13335","uptime_s":42,"seq":7,"canary_enabled":true,"h3_rtt_ms":21,"probes":[],"targets":[],"resolvers":[],"findings":[],"interface":{},"mtu":null,"drift":[],"bufferbloat":null,"ab":null,"export":{"path":"","state":"Idle","message":""}}
+{"p50_us":12000,"p95_us":48000,"jitter_us":3500,"loss_pct":0.5,"colo":"SJC"}
 ```
 
-The reader rejects a frame larger than 1 MiB before allocating its buffer. Missing fields in older frames fall back to defaults. On Unix, the daemon sets the socket mode to `0600` after binding. It removes the socket when it exits.
+The full current shape adds `schema_version`, `asn`, `uptime_s`, `seq`, `canary_enabled`, `h3_rtt_ms`, `probes`, `targets`, `resolvers`, `findings`, `interface`, `mtu`, `drift`, `bufferbloat`, `ab`, and `export`. Missing fields fall back to defaults, so older frames still parse.
+
+Unix uses a Unix domain socket. Windows uses a named pipe, with the endpoint path mapped to `\\.\pipe\<file stem>`.
+
+The reader rejects a frame larger than 1 MiB before allocating its buffer. On Unix, the daemon sets the socket mode to `0600` after binding and removes the socket when it exits.
 
 A client may send the same framing back with a command:
 
@@ -173,7 +184,7 @@ A client may send the same framing back with a command:
 | Crate | Purpose |
 | --- | --- |
 | `crates/net-core` | Ring buffers, target telemetry, baselines, ranking, classifier, redaction |
-| `crates/worker` | Probes, resolver racing, interface posture, socket correlation, CF trace |
+| `crates/worker` | Probes, resolver racing, interface posture, socket correlation, Cloudflare trace |
 | `crates/netd` | Daemon state, IPC, A/B runner, rollup, export |
 | `crates/cli` | `netd-cli` commands and reports |
 | `crates/tui` | `netd-tui` dashboard |
@@ -181,13 +192,14 @@ A client may send the same framing back with a command:
 ## Test
 
 ```sh
+cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 ## Build notes
 
-`.cargo/config.toml` contains the linker settings from the original plan for x86_64 Linux and macOS. The target `rustflags` also pass `--cfg reqwest_unstable`, which reqwest requires for its HTTP/3 feature. `sccache` is not installed on this machine, so the `rustc-wrapper` line is commented out.
+`.cargo/config.toml` has the linker settings for x86_64 Linux and macOS. The target `rustflags` also pass `--cfg reqwest_unstable`, which reqwest needs for HTTP/3. `sccache` is optional. Install it and uncomment the `rustc-wrapper` line to enable caching.
 
 ## License
 
