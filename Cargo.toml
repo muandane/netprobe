@@ -12,6 +12,7 @@ rust-version = "1.85"
 net-core = { path = "crates/net-core" }
 worker = { path = "crates/worker" }
 netd = { path = "crates/netd" }
+netd-tui = { path = "crates/tui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = [
@@ -22,6 +23,7 @@ tokio = { version = "1", features = [
     "sync",
     "time",
     "signal",
+    "process",
 ] }
 ratatui = "0.29"
 crossterm = "0.28"

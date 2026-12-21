@@ -1,8 +1,8 @@
+use crate::app::{App, Tab};
 use crate::graph::{self, Mirror};
 use crate::ipc::Status;
 use crate::state::{delta, format_delta, Point, GRAPH_POINTS};
-use crate::{App, Tab};
-use netd::ipc::{DaemonSnapshot, ProbeSnapshot};
+use netd::ipc::{DaemonSnapshot, ProbeSnapshot, TestState};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -36,8 +36,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let now = Instant::now();
     match app.tab {
         Tab::Overview => draw_overview_tab(frame, body, app, now),
-        Tab::Activity => draw_activity_tab(frame, body, app, now),
-        Tab::Graph => draw_graph_tab(frame, body, app, now),
+        Tab::Activity => draw_activity_tab(frame, body, app),
+        Tab::Graph => draw_graph_tab(frame, body, app),
         Tab::Health => draw_health_tab(frame, body, app, now),
     }
 
@@ -103,15 +103,41 @@ fn header_status(app: &App, compact: bool) -> (String, Color) {
     } else {
         format!("   ASN {asn}")
     };
+    let badges = if compact {
+        String::new()
+    } else {
+        let mut badges = String::new();
+        if let Some(snapshot) = snapshot {
+            match snapshot.interface.medium.as_str() {
+                "wifi" => badges.push_str("  wifi"),
+                "ethernet" => badges.push_str("  eth"),
+                _ => {}
+            }
+            if let Some(qdisc) = &snapshot.interface.qdisc {
+                badges.push_str(&format!("  {qdisc}"));
+            }
+            if !snapshot.drift.is_empty() {
+                badges.push_str(&format!("  drift:{}", snapshot.drift.len()));
+            }
+            if !snapshot.findings.is_empty() {
+                badges.push_str(&format!("  !{}", snapshot.findings.len()));
+            }
+        }
+        badges
+    };
 
-    (format!("● {state}   colo {colo}{asn}   up {uptime}"), color)
+    (
+        format!("● {state}   colo {colo}{asn}{badges}   up {uptime}"),
+        color,
+    )
 }
 
-fn draw_graph_tab(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
-    let [top, middle, bottom] = Layout::vertical([
+fn draw_graph_tab(frame: &mut Frame, area: Rect, app: &App) {
+    let [top, middle, bottom, alert] = Layout::vertical([
         Constraint::Min(10),
         Constraint::Length(5),
         Constraint::Length(8),
+        Constraint::Length(1),
     ])
     .areas(area);
     let [primary, _gap, side] = Layout::horizontal([
@@ -129,7 +155,8 @@ fn draw_graph_tab(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     draw_probe_states(frame, states, app);
 
     draw_middle_strip(frame, middle, app);
-    draw_bottom(frame, bottom, app, now);
+    draw_bottom(frame, bottom, app);
+    draw_alert_line(frame, alert, app);
 }
 
 /// Flat panel header: an accent tick, a bold title, then a rule to the edge.
@@ -657,7 +684,7 @@ fn leader(label: &str, value: &str, width: usize, color: Color) -> Line<'static>
     ])
 }
 
-fn draw_bottom(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
+fn draw_bottom(frame: &mut Frame, area: Rect, app: &App) {
     let [left, _gap, right] = Layout::horizontal([
         Constraint::Percentage(38),
         Constraint::Length(1),
@@ -666,7 +693,53 @@ fn draw_bottom(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     .areas(area);
 
     draw_ratio_bars(frame, left, app);
-    draw_probe_table(frame, right, app, now);
+    draw_probe_table(frame, right, app);
+}
+
+fn draw_alert_line(frame: &mut Frame, area: Rect, app: &App) {
+    let snapshot = app.snapshot();
+    let line = if let Some(ab) = snapshot
+        .and_then(|snapshot| snapshot.ab.as_ref())
+        .filter(|ab| ab.state == TestState::Running)
+    {
+        let delta = ab
+            .delta
+            .map(|delta| format_delta(delta.p95_us / 1000.0, 1, "ms"))
+            .unwrap_or_else(|| "-".to_string());
+        Line::from(vec![
+            Span::styled("A/B ", Style::default().fg(ACCENT)),
+            Span::styled(
+                format!("{} {}/{}s ", ab.label, ab.elapsed_s, ab.duration_s),
+                Style::default().fg(NEUTRAL),
+            ),
+            Span::styled(
+                format!("p95 Δ {delta}"),
+                Style::default().fg(if ab.delta.is_some_and(|delta| delta.regressed) {
+                    RED
+                } else {
+                    GREEN
+                }),
+            ),
+        ])
+    } else if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.findings.is_empty()) {
+        let mut spans = vec![Span::styled("FINDINGS ", Style::default().fg(DIM))];
+        for finding in snapshot.findings.iter().take(4) {
+            let color = match finding.severity.as_str() {
+                "critical" => RED,
+                "warning" => YELLOW,
+                _ => NEUTRAL,
+            };
+            spans.push(Span::styled(
+                format!("{} ", finding.code.as_str()),
+                Style::default().fg(color),
+            ));
+        }
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled("no findings", Style::default().fg(DIM)))
+    };
+
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_ratio_bars(frame: &mut Frame, area: Rect, app: &App) {
@@ -720,57 +793,114 @@ fn draw_ratio_bars(frame: &mut Frame, area: Rect, app: &App) {
         ]));
     }
 
+    if let Some(best) = snapshot.and_then(|snapshot| snapshot.resolvers.first()) {
+        lines.push(Line::from(vec![
+            Span::styled("DNS ", Style::default().fg(DIM)),
+            Span::styled(
+                format!("{} {}", best.label, best.protocol),
+                Style::default().fg(NEUTRAL),
+            ),
+            Span::styled(
+                format!(
+                    "  p95 {}  consistency {:.0}%",
+                    fmt_ms(best.p95_us),
+                    best.consistency_pct
+                ),
+                Style::default().fg(DIM),
+            ),
+        ]));
+    }
+
     frame.render_widget(Paragraph::new(lines), body);
 }
 
-fn draw_probe_table(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
-    let body = panel(frame, area, "Active Probes", RX);
+fn draw_probe_table(frame: &mut Frame, area: Rect, app: &App) {
+    let body = panel(frame, area, "Targets · best first", RX);
     let snapshot = app.snapshot();
     let header = Row::new(["Target", "Proto", "Last", "p95", "Loss", "Δ5m"])
         .style(Style::default().fg(DIM).add_modifier(Modifier::BOLD));
 
-    let rows: Vec<Row> = snapshot
-        .map(|snapshot| {
-            snapshot
-                .probes
-                .iter()
-                .map(|probe| {
-                    let (p95, loss, delta_text) = if probe.attempts == 0 {
-                        ("-".to_string(), "-".to_string(), "-".to_string())
-                    } else {
-                        let baseline = app.history.probe_baseline(now, &probe.target);
-                        (
-                            fmt_ms(probe.p95_us),
-                            fmt_pct(probe.loss_pct),
-                            baseline
-                                .map(|baseline| {
-                                    format_delta((probe.p95_us as f32 - baseline) / 1000.0, 1, "ms")
-                                })
-                                .unwrap_or_else(|| "-".to_string()),
-                        )
-                    };
+    let rows: Vec<Row> = match snapshot {
+        Some(snapshot) if !snapshot.targets.is_empty() => snapshot
+            .targets
+            .iter()
+            .map(|target| {
+                let proto = match target.id.kind.as_str() {
+                    "dns" => "DNS",
+                    "canary" => "QUIC",
+                    _ => "TCP",
+                };
+                let color = if target.stats.loss_pct > 0.0 {
+                    RED
+                } else if (target.stats.p50_us > 0
+                    && target.stats.p95_us as u64 > 2 * target.stats.p50_us as u64)
+                    || target.delta.is_some_and(|delta| delta.regressed)
+                {
+                    YELLOW
+                } else if target.stats.samples > 0 {
+                    GREEN
+                } else {
+                    NEUTRAL
+                };
+                let delta_text = target
+                    .delta
+                    .map(|delta| format_delta(delta.p95_us / 1000.0, 1, "ms"))
+                    .unwrap_or_else(|| "-".to_string());
 
-                    Row::new(vec![
-                        probe.target.clone(),
-                        probe.proto.clone(),
-                        probe.last_us.map(fmt_ms).unwrap_or_else(|| "-".to_string()),
-                        p95,
-                        loss,
-                        delta_text,
-                    ])
-                    .style(Style::default().fg(probe_color(probe)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                Row::new(vec![
+                    target.id.to_string(),
+                    proto.to_string(),
+                    target
+                        .stats
+                        .last_seen_us
+                        .map(fmt_ms)
+                        .unwrap_or_else(|| "-".to_string()),
+                    if target.stats.samples == 0 {
+                        "-".to_string()
+                    } else {
+                        fmt_ms(target.stats.p95_us)
+                    },
+                    if target.stats.samples == 0 {
+                        "-".to_string()
+                    } else {
+                        fmt_pct(target.stats.loss_pct)
+                    },
+                    delta_text,
+                ])
+                .style(Style::default().fg(color))
+            })
+            .collect(),
+        Some(snapshot) => snapshot
+            .probes
+            .iter()
+            .map(|probe| {
+                let (p95, loss) = if probe.attempts == 0 {
+                    ("-".to_string(), "-".to_string())
+                } else {
+                    (fmt_ms(probe.p95_us), fmt_pct(probe.loss_pct))
+                };
+
+                Row::new(vec![
+                    probe.target.clone(),
+                    probe.proto.clone(),
+                    probe.last_us.map(fmt_ms).unwrap_or_else(|| "-".to_string()),
+                    p95,
+                    loss,
+                    "-".to_string(),
+                ])
+                .style(Style::default().fg(probe_color(probe)))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
 
     let widths = [
-        Constraint::Min(9),
+        Constraint::Min(14),
         Constraint::Length(5),
-        Constraint::Length(7),
-        Constraint::Length(7),
+        Constraint::Length(8),
+        Constraint::Length(8),
         Constraint::Length(6),
-        Constraint::Length(7),
+        Constraint::Length(8),
     ];
     frame.render_widget(
         Table::new(rows, widths).header(header).column_spacing(1),
@@ -823,12 +953,24 @@ fn draw_overview_tab(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
                 Style::default().fg(DIM),
             ),
         ]),
+        Line::from(vec![
+            Span::styled("path      ", Style::default().fg(NEUTRAL)),
+            Span::styled(
+                format!(
+                    "{}  qdisc {}  drift {}",
+                    snapshot.interface.medium.as_str(),
+                    snapshot.interface.qdisc.as_deref().unwrap_or("-"),
+                    snapshot.drift.len()
+                ),
+                Style::default().fg(DIM),
+            ),
+        ]),
     ];
     frame.render_widget(Paragraph::new(lines), body);
-    draw_probe_table(frame, table_area, app, now);
+    draw_probe_table(frame, table_area, app);
 }
 
-fn draw_activity_tab(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
+fn draw_activity_tab(frame: &mut Frame, area: Rect, app: &App) {
     let [chart_area, table_area] =
         Layout::vertical([Constraint::Min(8), Constraint::Length(10)]).areas(area);
     let body = panel(frame, chart_area, "RTT History", RX);
@@ -839,7 +981,7 @@ fn draw_activity_tab(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
         .collect();
 
     graph::braille(frame, body, &rtt, aggregate_color(app.snapshot()));
-    draw_probe_table(frame, table_area, app, now);
+    draw_probe_table(frame, table_area, app);
 }
 
 fn draw_health_tab(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
@@ -900,6 +1042,41 @@ fn draw_health_tab(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
                 Style::default().fg(DIM),
             ),
         ]),
+        Line::from(vec![
+            Span::styled("findings  ", Style::default().fg(NEUTRAL)),
+            Span::styled(
+                format!("{}", snapshot.findings.len()),
+                Style::default().fg(if snapshot.findings.is_empty() {
+                    GREEN
+                } else {
+                    YELLOW
+                }),
+            ),
+            Span::styled(
+                snapshot
+                    .findings
+                    .first()
+                    .map(|finding| format!("  first {}", finding.code.as_str()))
+                    .unwrap_or_default(),
+                Style::default().fg(DIM),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("test      ", Style::default().fg(NEUTRAL)),
+            Span::styled(
+                snapshot
+                    .ab
+                    .as_ref()
+                    .map(|ab| {
+                        format!(
+                            "{:?} {} {}/{}s",
+                            ab.state, ab.label, ab.elapsed_s, ab.duration_s
+                        )
+                    })
+                    .unwrap_or_else(|| "idle".to_string()),
+                Style::default().fg(DIM),
+            ),
+        ]),
     ];
     frame.render_widget(Paragraph::new(lines), metrics);
     graph::braille(
@@ -945,6 +1122,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(" probe  ", Style::default().fg(DIM)),
         Span::styled("c", Style::default().fg(NEUTRAL)),
         Span::styled(" canary  ", Style::default().fg(DIM)),
+        Span::styled("t", Style::default().fg(NEUTRAL)),
+        Span::styled(" test  ", Style::default().fg(DIM)),
+        Span::styled("d", Style::default().fg(NEUTRAL)),
+        Span::styled(" diag  ", Style::default().fg(DIM)),
         Span::styled("e", Style::default().fg(NEUTRAL)),
         Span::styled(" export", Style::default().fg(DIM)),
     ];
@@ -986,6 +1167,8 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ),
         key_line("r", "force a probe now"),
         key_line("c", "toggle the canary probe and its graph series"),
+        key_line("t", "start or stop a 30-second A/B test"),
+        key_line("d", "export a redacted diagnostic report"),
         key_line("e", "export the snapshot and 5-minute baseline as JSON"),
         key_line("h", "toggle this help"),
         key_line("q", "quit"),
@@ -1278,7 +1461,7 @@ mod tests {
             "QUIC / UDP Canary",
             "CF Edge",
             "Path RTT",
-            "Active Probes",
+            "Targets · best first",
             "netd up",
         ] {
             assert!(screen.contains(needle), "missing {needle:?}");

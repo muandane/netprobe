@@ -10,4 +10,6 @@ default = []
 h3-canary = ["dep:reqwest"]
 
 [dependencies]
+net-core.workspace = true
 reqwest = { workspace = true, optional = true }
+tokio.workspace = true

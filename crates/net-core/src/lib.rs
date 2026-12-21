@@ -8,6 +8,22 @@
 
 use std::time::Duration;
 
+pub mod diagnose;
+pub mod redact;
+pub mod score;
+pub mod target;
+
+pub use diagnose::{
+    diagnose, BufferbloatReading, DiagnosisInput, DriftReading, Finding, FindingCode,
+    InterfaceReading, Medium, MtuReading, ResolverReading, Severity,
+};
+pub use redact::{redact, Redaction};
+pub use score::{rank, rank_resolvers, RankedTarget, ResolverCandidate, Score};
+pub use target::{
+    rfc3550_jitter, Baseline, BaselineWindow, Delta, TargetId, TargetKind, TargetSeries,
+    TargetStats,
+};
+
 /// One probe result. `rtt_us == None` means the probe was lost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -27,6 +43,7 @@ pub struct NetStats {
 /// Fixed-capacity ring buffer with no heap churn on writes.
 ///
 /// `N` must be greater than zero. Older samples are overwritten once full.
+#[derive(Clone, Debug)]
 pub struct RingBuffer<const N: usize> {
     buf: [Option<Sample>; N],
     head: usize,
@@ -62,6 +79,16 @@ impl<const N: usize> RingBuffer<N> {
         if self.len < N {
             self.len += 1;
         }
+    }
+
+    /// Live samples in arrival order, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &Sample> {
+        (0..self.len).map(move |i| {
+            let index = (self.head + N - self.len + i) % N;
+            self.buf[index]
+                .as_ref()
+                .expect("a live ring slot is filled")
+        })
     }
 
     /// Copy the live samples, measure jitter in arrival order, sort them, and
@@ -118,7 +145,7 @@ impl<const N: usize> Default for RingBuffer<N> {
 
 /// Percentile at `pct` using the index `(len - 1) * pct / 100` over an
 /// already sorted slice.
-fn percentile(sorted: &[u32], pct: usize) -> u32 {
+pub(crate) fn percentile(sorted: &[u32], pct: usize) -> u32 {
     if sorted.is_empty() {
         return 0;
     }

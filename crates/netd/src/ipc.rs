@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use net_core::{
+    Baseline, BufferbloatReading, Delta, DriftReading, Finding, InterfaceReading, MtuReading,
+    TargetId, TargetStats,
+};
+
 /// Largest accepted JSON frame. Prevents a malformed peer from forcing a
 /// multi-gigabyte allocation.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -12,6 +17,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonSnapshot {
+    pub schema_version: u32,
     pub p50_us: u32,
     pub p95_us: u32,
     pub jitter_us: u32,
@@ -23,11 +29,21 @@ pub struct DaemonSnapshot {
     pub canary_enabled: bool,
     pub h3_rtt_ms: Option<u32>,
     pub probes: Vec<ProbeSnapshot>,
+    pub targets: Vec<TargetSnapshot>,
+    pub resolvers: Vec<ResolverSnapshot>,
+    pub findings: Vec<Finding>,
+    pub interface: InterfaceReading,
+    pub mtu: Option<MtuReading>,
+    pub drift: Vec<DriftReading>,
+    pub bufferbloat: Option<BufferbloatReading>,
+    pub ab: Option<TestStatus>,
+    pub export: ExportStatus,
 }
 
 impl Default for DaemonSnapshot {
     fn default() -> Self {
         Self {
+            schema_version: SCHEMA_VERSION,
             p50_us: 0,
             p95_us: 0,
             jitter_us: 0,
@@ -39,8 +55,85 @@ impl Default for DaemonSnapshot {
             canary_enabled: true,
             h3_rtt_ms: None,
             probes: Vec::new(),
+            targets: Vec::new(),
+            resolvers: Vec::new(),
+            findings: Vec::new(),
+            interface: InterfaceReading::default(),
+            mtu: None,
+            drift: Vec::new(),
+            bufferbloat: None,
+            ab: None,
+            export: ExportStatus::default(),
         }
     }
+}
+
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// One ranked target with its window statistics and 5-minute reference.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TargetSnapshot {
+    pub id: TargetId,
+    pub stats: TargetStats,
+    pub baseline: Option<Baseline>,
+    pub delta: Option<Delta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResolverSnapshot {
+    pub label: String,
+    pub protocol: String,
+    pub p95_us: u32,
+    pub consistency_pct: f32,
+    pub best: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TestState {
+    #[default]
+    Idle,
+    Running,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TestStatus {
+    pub label: String,
+    pub state: TestState,
+    pub elapsed_s: u64,
+    pub duration_s: u64,
+    pub baseline: Option<Baseline>,
+    pub current: Option<TargetStats>,
+    pub delta: Option<Delta>,
+}
+
+impl Default for TestStatus {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            state: TestState::Idle,
+            elapsed_s: 0,
+            duration_s: 0,
+            baseline: None,
+            current: None,
+            delta: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportState {
+    #[default]
+    Idle,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportStatus {
+    pub path: String,
+    pub state: ExportState,
+    pub message: String,
 }
 
 /// Per-target statistics for one probe in the active set.
@@ -63,7 +156,19 @@ pub struct ProbeSnapshot {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonCommand {
     Probe,
-    Canary { enabled: bool },
+    Canary {
+        enabled: bool,
+    },
+    StartTest {
+        label: String,
+        duration_secs: u64,
+    },
+    StopTest,
+    ExportReport {
+        path: String,
+        redact: bool,
+        export_dns_profile: bool,
+    },
     Shutdown,
 }
 
@@ -398,6 +503,7 @@ mod tests {
                 p95_us: 20_000,
                 loss_pct: 11.1,
             }],
+            ..Default::default()
         }
     }
 
@@ -443,6 +549,16 @@ mod tests {
         for expected in [
             DaemonCommand::Probe,
             DaemonCommand::Canary { enabled: false },
+            DaemonCommand::StartTest {
+                label: "evening".to_string(),
+                duration_secs: 30,
+            },
+            DaemonCommand::StopTest,
+            DaemonCommand::ExportReport {
+                path: "/tmp/report.json".to_string(),
+                redact: true,
+                export_dns_profile: false,
+            },
             DaemonCommand::Shutdown,
         ] {
             let (mut writer, mut reader) = duplex(1024);

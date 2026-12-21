@@ -17,12 +17,6 @@ pub enum Status {
     Disconnected(String),
 }
 
-impl Status {
-    pub fn is_connected(&self) -> bool {
-        matches!(self, Self::Connected)
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Feed {
     pub status: Status,
@@ -90,12 +84,7 @@ where
 
     while commands.changed().await.is_ok() {
         let slot = commands.borrow_and_update().clone();
-        if slot.seq <= sent {
-            continue;
-        }
-        sent = slot.seq;
-
-        if let Some(command) = slot.command {
+        if let Some(command) = next_command(&slot, &mut sent) {
             if write_command(&mut writer, &command).await.is_err() {
                 return;
             }
@@ -103,9 +92,43 @@ where
     }
 }
 
+/// One command per sequence number. Returns `None` for a replayed slot or a
+/// slot with no command, and still advances the sequence.
+fn next_command(slot: &CommandSlot, sent: &mut u64) -> Option<DaemonCommand> {
+    if slot.seq <= *sent {
+        return None;
+    }
+    *sent = slot.seq;
+    slot.command.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_command_skips_replayed_slots() {
+        let mut sent = 3;
+        let old = CommandSlot {
+            seq: 3,
+            command: Some(DaemonCommand::Canary { enabled: false }),
+        };
+        assert_eq!(next_command(&old, &mut sent), None);
+
+        let new = CommandSlot {
+            seq: 4,
+            command: Some(DaemonCommand::Probe),
+        };
+        assert_eq!(next_command(&new, &mut sent), Some(DaemonCommand::Probe));
+        assert_eq!(sent, 4);
+
+        let empty = CommandSlot {
+            seq: 5,
+            command: None,
+        };
+        assert_eq!(next_command(&empty, &mut sent), None);
+        assert_eq!(sent, 5);
+    }
 
     #[test]
     fn parses_current_snapshot_json() {

@@ -6,11 +6,23 @@
 
 use std::collections::BTreeMap;
 
+pub mod net;
+pub mod sockets;
+pub mod system;
+
+pub use net::{
+    consistency_pct, default_gateway, dns_query, ping_rtt_us, pmtu_probe, resolver_candidates,
+    tcp_rtt_us, DnsAnswer, MtuProbe,
+};
+pub use sockets::{socket_table, Flow, SocketTable};
+pub use system::{interface_counters, interface_info, InterfaceInfo};
+
 /// Parsed `/cdn-cgi/trace` response plus an optional measured request time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CfTrace {
     pub colo: String,
     pub asn: String,
+    pub ip: String,
     pub warp: String,
     /// Elapsed time for the HTTP/3 trace request, in milliseconds.
     pub h3_rtt_ms: Option<u32>,
@@ -28,6 +40,7 @@ pub fn parse_trace(body: &str, h3_rtt_ms: Option<u32>) -> CfTrace {
     CfTrace {
         colo: map.get("colo").copied().unwrap_or("?").to_string(),
         asn: map.get("asn").copied().unwrap_or("?").to_string(),
+        ip: map.get("ip").copied().unwrap_or("?").to_string(),
         warp: map.get("warp").copied().unwrap_or("off").to_string(),
         h3_rtt_ms,
     }
@@ -85,6 +98,7 @@ kex=X25519
         let trace = parse_trace(body, Some(23));
         assert_eq!(trace.colo, "SJC");
         assert_eq!(trace.asn, "13335");
+        assert_eq!(trace.ip, "203.0.113.7");
         assert_eq!(trace.warp, "on");
         assert_eq!(trace.h3_rtt_ms, Some(23));
     }
@@ -94,6 +108,7 @@ kex=X25519
         let trace = parse_trace("colo=IAD\n", None);
         assert_eq!(trace.colo, "IAD");
         assert_eq!(trace.asn, "?");
+        assert_eq!(trace.ip, "?");
         assert_eq!(trace.warp, "off");
         assert_eq!(trace.h3_rtt_ms, None);
     }
