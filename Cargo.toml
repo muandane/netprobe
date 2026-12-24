@@ -15,6 +15,7 @@ netd = { path = "crates/netd" }
 netd-tui = { path = "crates/tui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",

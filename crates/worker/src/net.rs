@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
@@ -86,7 +86,12 @@ pub fn default_gateway() -> Option<IpAddr> {
 /// in this process.
 pub async fn ping_rtt_us(host: IpAddr, limit: Duration) -> Option<u32> {
     let mut command = tokio::process::Command::new("ping");
-    command.arg("-n").arg("-c").arg("1");
+    command
+        .arg("-n")
+        .arg("-c")
+        .arg("1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(target_os = "macos")]
     command.arg("-W").arg(limit.as_millis().to_string());
     #[cfg(target_os = "linux")]
@@ -280,7 +285,15 @@ pub fn consistency_pct(reference: &[IpAddr], sample: &[IpAddr]) -> f32 {
 
 /// Resolver candidates in preference order: system, configured, public.
 pub fn resolver_candidates() -> Vec<SocketAddr> {
+    resolver_candidates_with(&[])
+}
+
+/// Like [`resolver_candidates`], with extra resolvers slotted after the
+/// system ones and before the `NETPROBE_RESOLVERS` environment list.
+/// Duplicates keep their first occurrence.
+pub fn resolver_candidates_with(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut all = system_resolvers();
+    all.extend(extra.iter().copied());
     all.extend(configured_resolvers());
     all.extend(public_resolvers());
 
@@ -434,7 +447,12 @@ pub async fn pmtu_probe(host: IpAddr, limit: Duration) -> MtuProbe {
 async fn df_ping(host: IpAddr, mtu: u16, limit: Duration) -> bool {
     let payload = mtu.saturating_sub(28);
     let mut command = tokio::process::Command::new("ping");
-    command.arg("-n").arg("-c").arg("1");
+    command
+        .arg("-n")
+        .arg("-c")
+        .arg("1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(target_os = "macos")]
     command.arg("-D");
     #[cfg(target_os = "linux")]
@@ -558,6 +576,20 @@ mod tests {
                 "8.8.8.8:53".parse().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn resolver_candidates_with_keeps_extras_once_in_order() {
+        let first: SocketAddr = "203.0.113.53:53".parse().unwrap();
+        let second: SocketAddr = "203.0.113.54:53".parse().unwrap();
+        let public: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let candidates = resolver_candidates_with(&[first, first, second, public]);
+
+        assert_eq!(candidates.iter().filter(|addr| **addr == first).count(), 1);
+        assert_eq!(candidates.iter().filter(|addr| **addr == public).count(), 1);
+        let first_at = candidates.iter().position(|addr| *addr == first).unwrap();
+        let second_at = candidates.iter().position(|addr| *addr == second).unwrap();
+        assert!(first_at < second_at);
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ pub mod system;
 
 pub use net::{
     consistency_pct, default_gateway, dns_query, ping_rtt_us, pmtu_probe, resolver_candidates,
-    tcp_rtt_us, DnsAnswer, MtuProbe,
+    resolver_candidates_with, tcp_rtt_us, DnsAnswer, MtuProbe,
 };
 pub use sockets::{socket_table, Flow, SocketTable};
 pub use system::{interface_counters, interface_info, InterfaceInfo};

@@ -362,6 +362,13 @@ async fn test<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // The daemon may still be streaming the previous test's finished status
+    // when this command starts. Remember it so it is not mistaken for ours.
+    let stale = match timeout(Duration::from_secs(5), read_snapshot(stream)).await {
+        Ok(Ok(snapshot)) => snapshot.ab,
+        _ => None,
+    };
+
     write_command(
         stream,
         &DaemonCommand::StartTest {
@@ -392,7 +399,7 @@ where
                         io::Error::new(io::ErrorKind::TimedOut, "test did not finish in time")
                     })??;
                 if let Some(ab) = &snapshot.ab {
-                    if ab.state == TestState::Done {
+                    if test_finished(ab, stale.as_ref()) {
                         print_test(ab, options)?;
                         return Ok(ExitCode::SUCCESS);
                     }
@@ -405,12 +412,17 @@ where
         };
 
         if let Some(ab) = &snapshot.ab {
-            if ab.state == TestState::Done {
+            if test_finished(ab, stale.as_ref()) {
                 print_test(ab, options)?;
                 return Ok(ExitCode::SUCCESS);
             }
         }
     }
+}
+
+/// A `Done` status counts only when it is not the one from before the test.
+fn test_finished(status: &TestStatus, stale: Option<&TestStatus>) -> bool {
+    status.state == TestState::Done && stale != Some(status)
 }
 
 fn print_test(status: &TestStatus, options: &Options) -> io::Result<()> {
@@ -657,5 +669,31 @@ mod tests {
             panic!("expected run mode");
         };
         assert_eq!(redact("peer 203.0.113.7", &options), "peer 203.0.113.7");
+    }
+
+    #[test]
+    fn a_stale_finished_status_is_not_mistaken_for_the_new_one() {
+        let stale = TestStatus {
+            label: "tui".to_string(),
+            state: TestState::Done,
+            elapsed_s: 30,
+            duration_s: 30,
+            ..Default::default()
+        };
+        assert!(!test_finished(&stale, Some(&stale)));
+
+        let running = TestStatus {
+            state: TestState::Running,
+            elapsed_s: 12,
+            ..stale.clone()
+        };
+        assert!(!test_finished(&running, Some(&stale)));
+
+        let fresh = TestStatus {
+            label: "after-channel".to_string(),
+            ..stale.clone()
+        };
+        assert!(test_finished(&fresh, Some(&stale)));
+        assert!(test_finished(&fresh, None));
     }
 }

@@ -164,9 +164,17 @@ fn macos_interface(info: &mut InterfaceInfo) {
                 info.channel = parse_named_value(&text, "channel")
                     .and_then(|value| value.split_whitespace().next()?.parse().ok());
             }
-            _ => info
-                .notes
-                .push("Wi-Fi RSSI and channel need airport or privileged wdutil".to_string()),
+            _ => {
+                let (rssi, channel) = cached_wifi_summary();
+                info.rssi_dbm = rssi;
+                info.channel = channel;
+                if rssi.is_none() && channel.is_none() {
+                    info.notes.push(
+                        "Wi-Fi RSSI and channel need airport, system_profiler, or privileged wdutil"
+                            .to_string(),
+                    );
+                }
+            }
         }
     }
 
@@ -234,6 +242,84 @@ fn hardware_port_for(text: &str, device: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `system_profiler` takes about two seconds, so cache its answer for five
+/// minutes. Interface posture refreshes every few seconds and would otherwise
+/// pay that cost each time.
+#[cfg(target_os = "macos")]
+type WifiSummary = (Option<i16>, Option<u16>);
+
+#[cfg(target_os = "macos")]
+type WifiCache = std::sync::Mutex<Option<(std::time::Instant, WifiSummary)>>;
+
+#[cfg(target_os = "macos")]
+fn cached_wifi_summary() -> WifiSummary {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(300);
+    static CACHE: OnceLock<WifiCache> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, value)) = *guard {
+            if at.elapsed() < TTL {
+                return value;
+            }
+        }
+    }
+    let value = system_profiler_wifi();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), value));
+    }
+    value
+}
+
+#[cfg(target_os = "macos")]
+fn system_profiler_wifi() -> WifiSummary {
+    let Ok(output) = Command::new("system_profiler")
+        .arg("SPAirPortDataType")
+        .output()
+    else {
+        return (None, None);
+    };
+    if !output.status.success() {
+        return (None, None);
+    }
+    parse_system_profiler_wifi(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_system_profiler_wifi(text: &str) -> WifiSummary {
+    let current = text
+        .split_once("Current Network Information:")
+        .map(|(_, rest)| rest)
+        .unwrap_or(text);
+    let current = current
+        .split("Other Local Wi-Fi Networks:")
+        .next()
+        .unwrap_or(current);
+    let mut rssi = None;
+    let mut channel = None;
+    for line in current.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Signal / Noise:") {
+            rssi = rest
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse().ok());
+        } else if let Some(rest) = trimmed.strip_prefix("Channel:") {
+            channel = rest
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse().ok());
+        }
+        if rssi.is_some() && channel.is_some() {
+            break;
+        }
+    }
+    (rssi, channel)
 }
 
 #[cfg(target_os = "linux")]
@@ -422,6 +508,30 @@ Device: en5
         assert_eq!(hardware_port_for(text, "en0").as_deref(), Some("Wi-Fi"));
         assert_eq!(hardware_port_for(text, "en5").as_deref(), Some("Ethernet"));
         assert_eq!(hardware_port_for(text, "en9"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_profiler_wifi_parses_only_the_current_network() {
+        let text = "\
+Wi-Fi:
+
+      Interfaces:
+        en0:
+
+          Current Network Information:
+            MyNetwork:
+              PHY Mode: 802.11ax
+              Channel: 40 (5GHz, 80MHz)
+              Signal / Noise: -72 dBm / -90 dBm
+              Transmit Rate: 324
+
+          Other Local Wi-Fi Networks:
+            Neighbor:
+              Channel: 149 (5GHz, 160MHz)
+              Signal / Noise: -50 dBm / -92 dBm
+";
+        assert_eq!(parse_system_profiler_wifi(text), (Some(-72), Some(40)));
     }
 
     #[cfg(target_os = "linux")]

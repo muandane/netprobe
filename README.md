@@ -108,11 +108,35 @@ The IPC reader runs on its own task. The UI polls it every 200 ms, so drawing ne
 | Variable | Purpose |
 | --- | --- |
 | `NETD_SOCKET` | IPC endpoint shared by all three programs |
+| `NETPROBE_CONFIG` | Config file for `netd` (see below) |
 | `NETPROBE_RESOLVERS` | Extra DNS servers, comma-separated as `ip` or `ip:port` |
 | `NETPROBE_TARGETS` | Extra probes, comma-separated as `label=host:port` or `host:port` |
 | `NETPROBE_ALLOW` | Only correlate processes whose name contains one of these values |
 | `NETPROBE_BLOCK` | Extra process names to exclude from correlation |
 | `NETPROBE_SOCKET_LIMIT` | Maximum correlated probe targets, default 8 |
+
+### Config file
+
+`netd` reads a TOML config file when one is present. `--config PATH` wins, then `$NETPROBE_CONFIG`, then `$XDG_CONFIG_HOME/netprobe/config.toml`, then `~/.config/netprobe/config.toml`. A missing default file is fine. A missing or invalid explicit file stops the daemon from starting. Unknown keys are rejected.
+
+```toml
+probe_interval_secs = 2
+probe_timeout_ms = 750
+max_resolvers = 4
+resolvers = ["9.9.9.9", "1.1.1.1:5353"]
+targets = ["cs2=1.2.3.4:27015", "9.9.9.9:443"]
+
+[filter]
+allow = ["cs2", "spotify"]
+block = ["qbittorrent"]
+limit = 8
+```
+
+`probe_interval_secs`, `probe_timeout_ms`, and `max_resolvers` must be at least 1. Resolver entries are `ip` (port 53 assumed) or `ip:port`. Target entries are `host:port` or `label=host:port`, the same shape as `NETPROBE_TARGETS`.
+
+In `[filter]`, `allow` matches process names by case-insensitive substring, and `block` adds names to the built-in exclusions (`mDNSResponder`, `rapportd`, `identityservicesd`). A non-empty `allow` list restricts correlation to matching processes only. `limit` caps how many correlated flows are kept.
+
+Environment variables override the file setting by setting. `NETPROBE_ALLOW`, `NETPROBE_SOCKET_LIMIT`, and `NETPROBE_TARGETS` replace the file value. `NETPROBE_BLOCK` adds to it. Resolvers from the file and from `NETPROBE_RESOLVERS` both apply, after the system resolvers.
 
 ## Measurements
 

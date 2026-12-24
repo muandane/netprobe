@@ -1,3 +1,4 @@
+mod config;
 mod state;
 
 use net_core::{
@@ -19,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, Instant};
-use worker::sockets::{Flow, SocketFilter};
+use worker::sockets::Flow;
 
 #[cfg(windows)]
 use netd::ipc::serve_named_pipe as serve;
@@ -27,8 +28,6 @@ use netd::ipc::serve_named_pipe as serve;
 use netd::ipc::serve_unix as serve;
 
 const WINDOW: usize = 64;
-const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
-const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(8);
 const INTERFACE_REFRESH_TICKS: u64 = 10;
 const SOCKET_REFRESH_TICKS: u64 = 10;
@@ -36,7 +35,6 @@ const COUNTER_SAMPLE_TICKS: u64 = 5;
 const MTU_INTERVAL: Duration = Duration::from_secs(300);
 const ROLLUP_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const DRIFT_CAPACITY: usize = 16;
-const MAX_RESOLVERS: usize = 4;
 const MAX_GAME_TARGETS: usize = 3;
 const MAX_CUSTOM_TARGETS: usize = 4;
 
@@ -46,6 +44,7 @@ Usage: netd [OPTIONS]
   -d, --daemon         run in the background and exit
       --stop           stop the daemon listening on the endpoint
       --socket PATH    IPC endpoint (default: $NETD_SOCKET or $XDG_RUNTIME_DIR/netd.sock)
+      --config PATH    config file (default: $NETPROBE_CONFIG or $XDG_CONFIG_HOME/netprobe/config.toml, else ~/.config/netprobe/config.toml)
       --log-file PATH  background stderr log (default: <socket>.log)
   -h, --help           show this help";
 
@@ -54,6 +53,7 @@ struct Options {
     socket: PathBuf,
     daemon: bool,
     stop: bool,
+    config: Option<PathBuf>,
     log_file: Option<PathBuf>,
 }
 
@@ -71,6 +71,7 @@ fn parse_args(
         socket: default_socket,
         daemon: false,
         stop: false,
+        config: None,
         log_file: None,
     };
     let mut args = args.into_iter();
@@ -81,6 +82,9 @@ fn parse_args(
             Some("--stop") => options.stop = true,
             Some("--socket") => {
                 options.socket = PathBuf::from(args.next().ok_or("--socket needs a path")?)
+            }
+            Some("--config") => {
+                options.config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?))
             }
             Some("--log-file") => {
                 options.log_file =
@@ -167,11 +171,25 @@ async fn run_main() -> io::Result<()> {
         return stop(&options.socket).await;
     }
 
+    let env_config = std::env::var_os("NETPROBE_CONFIG").map(PathBuf::from);
+    let (config_path, config_required) = config::resolve_config_path(
+        options.config.as_deref(),
+        env_config.as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_ref(),
+        std::env::var_os("HOME").as_ref(),
+    );
+    let (loaded_config, daemon_config) = config::load(
+        config_path.as_deref(),
+        config_required,
+        &config::EnvOverrides::from_env(),
+    )
+    .map_err(io::Error::other)?;
+
     if options.daemon {
-        return spawn_background(&options);
+        return spawn_background(&options, loaded_config.as_deref());
     }
 
-    run(options.socket).await
+    run(options.socket, daemon_config).await
 }
 
 async fn stop(socket: &std::path::Path) -> io::Result<()> {
@@ -218,7 +236,7 @@ fn no_daemon(err: &io::Error) -> bool {
     )
 }
 
-fn spawn_background(options: &Options) -> io::Result<()> {
+fn spawn_background(options: &Options, config_path: Option<&std::path::Path>) -> io::Result<()> {
     let log_path = options
         .log_file
         .clone()
@@ -236,6 +254,9 @@ fn spawn_background(options: &Options) -> io::Result<()> {
 
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("--socket").arg(&options.socket);
+    if let Some(path) = config_path {
+        command.arg("--config").arg(path);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -259,11 +280,14 @@ fn spawn_background(options: &Options) -> io::Result<()> {
     println!("netd running in background");
     println!("  pid       {}", child.id());
     println!("  endpoint  {}", options.socket.display());
+    if let Some(path) = config_path {
+        println!("  config    {}", path.display());
+    }
     println!("  log       {}", log_path.display());
     Ok(())
 }
 
-async fn run(socket: PathBuf) -> io::Result<()> {
+async fn run(socket: PathBuf, daemon_config: config::DaemonConfig) -> io::Result<()> {
     let (snapshot_tx, snapshot_rx) = watch::channel(DaemonSnapshot::default());
     let (command_tx, command_rx) = mpsc::channel(8);
     let (canary_tx, canary_rx) = watch::channel(CanaryState::default());
@@ -282,6 +306,7 @@ async fn run(socket: PathBuf) -> io::Result<()> {
         shutdown_tx,
         mtu_rx,
         Rollup::new(socket.with_extension("ndjson"), ROLLUP_MAX_BYTES),
+        daemon_config,
     ));
 
     let result = tokio::select! {
@@ -343,6 +368,7 @@ async fn mtu_loop(tx: watch::Sender<Option<MtuReading>>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn probe_loop(
     tx: watch::Sender<DaemonSnapshot>,
     canary_rx: watch::Receiver<CanaryState>,
@@ -351,6 +377,7 @@ async fn probe_loop(
     shutdown: watch::Sender<bool>,
     mtu_rx: watch::Receiver<Option<MtuReading>>,
     rollup: Rollup,
+    daemon_config: config::DaemonConfig,
 ) {
     let started = Instant::now();
     let gateway = worker::default_gateway();
@@ -364,12 +391,18 @@ async fn probe_loop(
     let mut interface = InterfaceReading::default();
     let mut bufferbloat: Option<BufferbloatReading> = None;
     let mut counters: Option<(u64, u64, Instant)> = None;
-    let socket_filter = SocketFilter::from_env();
-    let custom_targets = configured_targets();
+    let config::DaemonConfig {
+        probe_interval,
+        probe_timeout,
+        max_resolvers,
+        extra_resolvers,
+        targets: custom_targets,
+        socket_filter,
+    } = daemon_config;
     let mut game_flows: Vec<Flow> = Vec::new();
-    let mut resolver_servers: Vec<SocketAddr> = worker::resolver_candidates()
+    let mut resolver_servers: Vec<SocketAddr> = worker::resolver_candidates_with(&extra_resolvers)
         .into_iter()
-        .take(MAX_RESOLVERS)
+        .take(max_resolvers)
         .collect();
     let mut export = ExportStatus::default();
     let mut pending_export: Option<ExportRequest> = None;
@@ -447,13 +480,20 @@ async fn probe_loop(
         if tick % SOCKET_REFRESH_TICKS == 0 {
             let table = worker::socket_table(&socket_filter);
             game_flows = table.flows;
-            resolver_servers = worker::resolver_candidates()
+            resolver_servers = worker::resolver_candidates_with(&extra_resolvers)
                 .into_iter()
-                .take(MAX_RESOLVERS)
+                .take(max_resolvers)
                 .collect();
         }
 
-        let outcomes = probe_round(gateway, &resolver_servers, &game_flows, &custom_targets).await;
+        let outcomes = probe_round(
+            gateway,
+            &resolver_servers,
+            &game_flows,
+            &custom_targets,
+            probe_timeout,
+        )
+        .await;
 
         let mut primary_rtt = None;
         for outcome in &outcomes {
@@ -627,18 +667,12 @@ async fn probe_loop(
 
         delay = if aggregate_rtt.is_some() {
             failures = 0;
-            PROBE_INTERVAL
+            probe_interval
         } else {
             failures = failures.saturating_add(1);
             net_core::backoff_jitter(failures, Duration::from_millis(500)).min(MAX_BACKOFF)
         };
     }
-}
-
-fn configured_targets() -> Vec<(TargetId, String)> {
-    std::env::var("NETPROBE_TARGETS")
-        .map(|value| parse_custom_targets(&value))
-        .unwrap_or_default()
 }
 
 /// Comma-separated `label=host:port` entries. A bare `host:port` uses the
@@ -666,17 +700,27 @@ async fn probe_round(
     resolvers: &[SocketAddr],
     games: &[Flow],
     custom: &[(TargetId, String)],
+    timeout: Duration,
 ) -> Vec<ProbeOutcome> {
     let mut set = JoinSet::new();
 
     if let Some(gateway) = gateway {
-        let id = TargetId::new(TargetKind::Gateway, format!("{gateway}:443"));
+        let id = TargetId::new(TargetKind::Gateway, gateway.to_string());
         set.spawn(async move {
-            let target = format!("{gateway}:443");
-            let rtt = match worker::tcp_rtt_us(&target, PROBE_TIMEOUT).await {
-                Some(rtt) => Some(rtt),
-                None => worker::ping_rtt_us(gateway, PROBE_TIMEOUT).await,
-            };
+            // ICMP is the cheapest liveness check. Many gateways drop TCP:443,
+            // so race the common ports instead of trusting a single one.
+            let mut rtt = worker::ping_rtt_us(gateway, timeout).await;
+            if rtt.is_none() {
+                let https = format!("{gateway}:443");
+                let http = format!("{gateway}:80");
+                let dns = format!("{gateway}:53");
+                let (https, http, dns) = tokio::join!(
+                    worker::tcp_rtt_us(&https, timeout),
+                    worker::tcp_rtt_us(&http, timeout),
+                    worker::tcp_rtt_us(&dns, timeout),
+                );
+                rtt = https.or(http).or(dns);
+            }
             ProbeOutcome {
                 id,
                 rtt_us: rtt,
@@ -690,7 +734,7 @@ async fn probe_round(
         set.spawn(async move {
             ProbeOutcome {
                 id,
-                rtt_us: worker::tcp_rtt_us(target, PROBE_TIMEOUT).await,
+                rtt_us: worker::tcp_rtt_us(target, timeout).await,
                 dns: None,
             }
         });
@@ -699,7 +743,7 @@ async fn probe_round(
     for server in resolvers.iter().copied() {
         let id = TargetId::dns(server.to_string());
         set.spawn(async move {
-            match worker::dns_query(server, worker::net::DNS_NAME, PROBE_TIMEOUT).await {
+            match worker::dns_query(server, worker::net::DNS_NAME, timeout).await {
                 Ok(answer) => ProbeOutcome {
                     id,
                     rtt_us: Some(answer.elapsed_us),
@@ -720,7 +764,7 @@ async fn probe_round(
         set.spawn(async move {
             ProbeOutcome {
                 id,
-                rtt_us: worker::tcp_rtt_us(&target, PROBE_TIMEOUT).await,
+                rtt_us: worker::tcp_rtt_us(&target, timeout).await,
                 dns: None,
             }
         });
@@ -732,7 +776,7 @@ async fn probe_round(
         set.spawn(async move {
             ProbeOutcome {
                 id,
-                rtt_us: worker::tcp_rtt_us(&target, PROBE_TIMEOUT).await,
+                rtt_us: worker::tcp_rtt_us(&target, timeout).await,
                 dns: None,
             }
         });
@@ -804,6 +848,7 @@ mod tests {
                 socket: default_socket(),
                 daemon: false,
                 stop: false,
+                config: None,
                 log_file: None,
             })
         );
@@ -827,6 +872,7 @@ mod tests {
                 socket: PathBuf::from("/tmp/custom.sock"),
                 daemon: true,
                 stop: false,
+                config: None,
                 log_file: Some(PathBuf::from("/tmp/custom.log")),
             })
         );
@@ -840,6 +886,7 @@ mod tests {
                 socket: default_socket(),
                 daemon: false,
                 stop: true,
+                config: None,
                 log_file: None,
             })
         );
@@ -847,9 +894,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_config_path() {
+        assert_eq!(
+            parse_args(args(&["--config", "/tmp/netprobe.toml"]), default_socket()).unwrap(),
+            Mode::Run(Options {
+                socket: default_socket(),
+                daemon: false,
+                stop: false,
+                config: Some(PathBuf::from("/tmp/netprobe.toml")),
+                log_file: None,
+            })
+        );
+    }
+
+    #[test]
     fn rejects_unknown_and_incomplete_flags() {
         assert!(parse_args(args(&["--nope"]), default_socket()).is_err());
         assert!(parse_args(args(&["--socket"]), default_socket()).is_err());
+        assert!(parse_args(args(&["--config"]), default_socket()).is_err());
         assert!(parse_args(args(&["--log-file"]), default_socket()).is_err());
     }
 
